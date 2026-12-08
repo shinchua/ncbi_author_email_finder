@@ -286,7 +286,6 @@ def extract_author_email_from_note(
     given_tokens = tokenize_name(target_given)
 
     # Check if the target author is mentioned anywhere in the note
-    note_lower = note_text.lower()
     author_mentioned = False
     search_patterns: List[str] = []
 
@@ -698,11 +697,9 @@ with col_aff:
         placeholder="e.g., St. Marianna University or Tokyo",
     )
 
-max_papers = st.slider(
+max_papers = st.selectbox(
     "Max articles to inspect per database",
-    min_value=10,
-    max_value=300,
-    step=10,
+    options=[100, 300],
     key="max_papers_input",
 )
 
@@ -730,18 +727,30 @@ if search_clicked:
         st.warning("Please enter an author name before searching.")
     else:
         st.session_state["last_search_time"] = time.monotonic()
-        with st.spinner(f"Searching PubMed and PMC for **{author_name.strip()}**..."):
-            try:
+        clean_author = author_name.strip()
+        clean_aff = affiliation.strip()
+        try:
+            with st.spinner(f"Searching PubMed and PMC for **{clean_author}** (up to {max_papers} articles)..."):
                 results = search_ncbi_author_emails(
-                    author_name=author_name.strip(),
-                    affiliation=affiliation.strip(),
+                    author_name=clean_author,
+                    affiliation=clean_aff,
                     max_papers=max_papers,
                     has_api_key=has_api_key,
                 )
-                st.session_state["search_results"] = results
-                st.session_state["last_searched_author"] = author_name.strip()
-            except Exception as exc:
-                st.error(f"NCBI search failed: {exc}")
+
+            if not results and max_papers == 100:
+                with st.spinner(f"No matches in top 100 — expanding search for **{clean_author}** to 300 articles..."):
+                    results = search_ncbi_author_emails(
+                        author_name=clean_author,
+                        affiliation=clean_aff,
+                        max_papers=300,
+                        has_api_key=has_api_key,
+                    )
+
+            st.session_state["search_results"] = results
+            st.session_state["last_searched_author"] = clean_author
+        except Exception as exc:
+            st.error(f"NCBI search failed: {exc}")
 
 results = st.session_state["search_results"]
 if results is not None:
