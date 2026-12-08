@@ -6,61 +6,80 @@ import time
 import urllib.error
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 
 import streamlit as st
 from Bio import Entrez
 
-# ---------------------------------------------------------------------------
-# Page Configuration
-# ---------------------------------------------------------------------------
+# =====================================================================
+# Page & App Configuration
+# =====================================================================
 st.set_page_config(
     page_title="NCBI Author Email Finder",
     page_icon="🔬",
     layout="wide",
 )
 
-# ---------------------------------------------------------------------------
-# Secrets & Entrez Configuration
-# ---------------------------------------------------------------------------
-NCBI_EMAIL = st.secrets.get("NCBI_EMAIL", "")
-NCBI_API_KEY = st.secrets.get("NCBI_API_KEY", "")
-
-if not NCBI_EMAIL:
-    st.error(
-        "Missing `NCBI_EMAIL` in Streamlit secrets. "
-        "Please configure `.streamlit/secrets.toml` locally or add `NCBI_EMAIL` in "
-        "Streamlit Community Cloud -> Settings -> Secrets."
-    )
-    st.stop()
-
-Entrez.email = NCBI_EMAIL
-if NCBI_API_KEY:
-    Entrez.api_key = NCBI_API_KEY
-
-# ---------------------------------------------------------------------------
-# Thread-Safe Global Rate Limiter & Retry Wrapper
-# ---------------------------------------------------------------------------
-_RATE_LOCK = threading.Lock()
-_LAST_REQUEST_TS = 0.0
-# NCBI allows 3 req/sec without API key, 10 req/sec with API key.
-# Use conservative margins (2.5 req/sec and 8.5 req/sec) for multi-user safety.
-_MIN_INTERVAL = (1.0 / 8.5) if NCBI_API_KEY else (1.0 / 2.5)
+EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+SEARCH_COOLDOWN_SECONDS = 1.0
 
 
-def throttled_entrez_call(func, *args, max_retries: int = 3, **kwargs):
-    """Execute a Bio.Entrez call with global rate limiting and exponential backoff."""
-    global _LAST_REQUEST_TS
+# =====================================================================
+# Thread-Safe Global Rate Limiter for Concurrent Streamlit Users
+# =====================================================================
+class GlobalRateLimiter:
+    """Enforces NCBI E-utilities rate limits safely across user sessions."""
 
-    for attempt in range(max_retries):
-        with _RATE_LOCK:
+    def __init__(self, min_interval: float):
+        self.min_interval = min_interval
+        self.lock = threading.Lock()
+        self.last_call = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
             now = time.monotonic()
-            wait = _MIN_INTERVAL - (now - _LAST_REQUEST_TS)
-            if wait > 0:
-                time.sleep(wait)
-            _LAST_REQUEST_TS = time.monotonic()
+            elapsed = now - self.last_call
+            if elapsed < self.min_interval:
+                time.sleep(self.min_interval - elapsed)
+            self.last_call = time.monotonic()
 
+
+@st.cache_resource
+def get_rate_limiter(has_api_key: bool) -> GlobalRateLimiter:
+    # NCBI limits: 3 req/sec without API key (use 2.5/s), 10 req/sec with key (use 8.5/s)
+    interval = (1.0 / 8.5) if has_api_key else (1.0 / 2.5)
+    return GlobalRateLimiter(min_interval=interval)
+
+
+def configure_entrez() -> Tuple[bool, str]:
+    """Load NCBI credentials from st.secrets."""
+    email = ""
+    api_key = ""
+    try:
+        email = st.secrets.get("NCBI_EMAIL", "").strip()
+        api_key = st.secrets.get("NCBI_API_KEY", "").strip()
+    except Exception:
+        pass
+
+    if not email:
+        return False, ""
+
+    Entrez.email = email
+    if api_key:
+        Entrez.api_key = api_key
+    return True, api_key
+
+
+def throttled_entrez_call(func, has_api_key: bool, max_retries: int = 3, **kwargs):
+    """Execute an Entrez call with global rate limiting and exponential backoff."""
+    limiter = get_rate_limiter(has_api_key)
+    for attempt in range(max_retries):
+        limiter.wait()
         try:
-            return func(*args, **kwargs)
+            handle = func(**kwargs)
+            data = handle.read()
+            handle.close()
+            return data
         except urllib.error.HTTPError as err:
             if err.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
                 time.sleep(1.5 * (2 ** attempt))
@@ -73,32 +92,20 @@ def throttled_entrez_call(func, *args, max_retries: int = 3, **kwargs):
             raise
 
 
-# ---------------------------------------------------------------------------
-# Regex & Normalization Helpers
-# ---------------------------------------------------------------------------
-EMAIL_REGEX = re.compile(
-    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
-    re.IGNORECASE,
-)
-
-
+# =====================================================================
+# Text Normalization & Name Matching Helpers
+# =====================================================================
 def normalize_text(text: str) -> str:
-    """Lowercase and collapse whitespace."""
-    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+    return re.sub(r"\s+", " ", (text or "").strip())
 
 
 def tokenize_name(name: str) -> List[str]:
-    """Split a name into lowercase alphabetic tokens (splitting spaces, commas, hyphens)."""
-    raw_tokens = re.split(r"[\s,.-]+", (name or "").strip().lower())
-    return [t for t in raw_tokens if t]
+    clean = re.sub(r"[^\w\s-]", " ", name.lower())
+    return [t for t in re.split(r"[\s,-]+", clean) if t]
 
 
 def is_name_match(query_name: str, surname: str, given_names: str) -> bool:
-    """
-    Check whether a paper's author (surname + given_names) matches the user's query.
-    Supports exact tokens, hyphenated/compound surnames (e.g., Shishido -> Shishido-Hara),
-    and initial-only given names (e.g., Hirofumi -> H).
-    """
+    """Verify whether a candidate XML author matches the requested author name."""
     q_tokens = tokenize_name(query_name)
     if not q_tokens:
         return False
@@ -110,707 +117,684 @@ def is_name_match(query_name: str, surname: str, given_names: str) -> bool:
     if not all_author_tokens:
         return False
 
-    # Require the query's surname token (last token) to match a surname token (exact or prefix)
+    # Single-token search
+    if len(q_tokens) == 1:
+        q = q_tokens[0]
+        return any(tok == q or (len(q) >= 3 and tok.startswith(q)) for tok in all_author_tokens)
+
+    # Multi-token search: check both "Given ... Surname" and "Surname Given ..." orderings
     q_surname = q_tokens[-1]
-    surname_matched = any(
-        st_tok == q_surname or st_tok.startswith(q_surname) or q_surname.startswith(st_tok)
-        for st_tok in s_tokens
+    q_given = q_tokens[:-1]
+
+    surname_ok = any(
+        tok == q_surname or (len(q_surname) >= 3 and tok.startswith(q_surname))
+        for tok in s_tokens
     )
-    if not surname_matched:
+    if not surname_ok and len(q_tokens) == 2:
+        # Handle inverted input like "Hashimoto Hirofumi"
+        alt_surname = q_tokens[0]
+        if any(tok == alt_surname or (len(alt_surname) >= 3 and tok.startswith(alt_surname)) for tok in s_tokens):
+            q_surname = alt_surname
+            q_given = [q_tokens[1]]
+            surname_ok = True
+
+    if not surname_ok:
         return False
 
-    if len(q_tokens) == 1:
-        return True
-
-    # Check given name tokens (either full match or initial match against given_names)
-    q_given = q_tokens[:-1]
-    for qt in q_given:
-        matched = False
-        for gt in g_tokens:
-            if gt == qt or gt.startswith(qt) or (len(qt) == 1 and gt.startswith(qt)):
-                matched = True
-                break
-            if len(gt) == 1 and qt.startswith(gt):
-                matched = True
-                break
-        if not matched:
-            return False
+    for qg in q_given:
+        if len(qg) == 1:
+            if not any(gt.startswith(qg) for gt in g_tokens):
+                return False
+        else:
+            if not any(gt == qg or gt.startswith(qg) for gt in g_tokens):
+                return False
 
     return True
 
 
 def is_affiliation_match(query_aff: str, author_affs: List[str]) -> bool:
-    """Check if all tokens in query_aff appear within the author's affiliation strings."""
-    if not query_aff or not query_aff.strip():
+    if not query_aff.strip():
         return True
-    q_tokens = [t for t in re.split(r"[\s,;()/-]+", query_aff.strip().lower()) if len(t) > 1]
-    if not q_tokens:
-        return True
-    combined_aff = " ".join(author_affs).lower()
-    return all(tok in combined_aff for tok in q_tokens)
+    combined = " ".join(author_affs).lower()
+    keywords = [w for w in re.split(r"[^\w]+", query_aff.lower()) if len(w) > 1]
+    return all(kw in combined for kw in keywords)
 
 
-def extract_emails(text: str) -> List[str]:
-    """Return unique cleaned email addresses found in text."""
-    if not text:
-        return []
-    found = EMAIL_REGEX.findall(text)
-    cleaned = []
+def clean_affiliation_text(raw_aff: str) -> str:
+    """Remove leading footnote markers and inline emails from affiliation text."""
+    text = normalize_text(raw_aff)
+    text = re.sub(r"^[\d*†‡§¶a-zA-Z]?[\s.)]+(?=[A-Z])", "", text)
+    text = EMAIL_REGEX.sub("", text)
+    text = re.sub(r"(?i)\b(electronic address|e-mail|email)\s*:?\s*[.;,]?", "", text)
+    text = re.sub(r"\s*[;,]+\s*$", "", text).strip()
+    return normalize_text(text)
+
+
+# =====================================================================
+# Tiered NCBI E-Utilities Query Builders & Fetchers
+# =====================================================================
+def build_query(db: str, author_name: str, affiliation: str, tier: int) -> str:
+    """
+    Build tiered search queries:
+      Tier 1: Full given name + surname (inverted [fau] for PubMed, exact/prefix for PMC)
+      Tier 2: Surname + first initial [Author] (with prefix wildcard for compound surnames)
+      Tier 3: Broad text fallback
+    """
+    tokens = tokenize_name(author_name)
+    raw_clean = normalize_text(author_name)
+
+    if tier == 1 and len(tokens) >= 2:
+        first_token = tokens[0]
+        surname_token = tokens[-1]
+        if db == "pubmed":
+            author_query = (
+                f'("{surname_token}, {first_token}"[fau] OR '
+                f'({surname_token}*[fau] AND {first_token}[fau]))'
+            )
+        else:
+            author_query = (
+                f'("{first_token} {surname_token}"[Author] OR '
+                f'({first_token}[Author] AND {surname_token}*[Author]))'
+            )
+    elif tier == 2 and len(tokens) >= 2:
+        first_initial = tokens[0][0]
+        surname_token = tokens[-1]
+        author_query = (
+            f'({surname_token} {first_initial}[Author] OR '
+            f'"{surname_token} {first_initial}"*[Author])'
+        )
+    elif tier in (1, 2):
+        author_query = f"{raw_clean}*[Author]"
+    else:
+        author_query = " AND ".join(f'"{t}"' for t in tokens) if tokens else f'"{raw_clean}"'
+
+    aff_clean = normalize_text(affiliation)
+    if aff_clean:
+        aff_field = "[Affiliation]" if db == "pubmed" else "[Affiliation]"
+        return f"({author_query}) AND ({aff_clean}{aff_field})"
+    return author_query
+
+
+def fetch_ids_tiered(
+    db: str,
+    author_name: str,
+    affiliation: str,
+    max_papers: int,
+    has_api_key: bool,
+) -> List[str]:
+    """Run Tier 1 (full name) first, topping up with Tier 2 (initials) and Tier 3 if needed."""
+    collected: List[str] = []
     seen = set()
-    for em in found:
-        em_clean = em.rstrip(".,;:)]}>")
-        em_lower = em_clean.lower()
-        if em_lower not in seen:
-            seen.add(em_lower)
-            cleaned.append(em_clean)
-    return cleaned
+
+    for tier in (1, 2, 3):
+        if len(collected) >= max_papers:
+            break
+        remaining = max_papers - len(collected)
+        term = build_query(db, author_name, affiliation, tier=tier)
+        xml_bytes = throttled_entrez_call(
+            Entrez.esearch,
+            has_api_key=has_api_key,
+            db=db,
+            term=term,
+            retmax=remaining,
+            sort="relevance",
+        )
+        root = ET.fromstring(xml_bytes)
+        for id_el in root.findall(".//IdList/Id"):
+            if id_el.text and id_el.text not in seen:
+                seen.add(id_el.text)
+                collected.append(id_el.text)
+
+        # If Tier 1 already returned substantial matches, avoid flooding with noisy initial matches
+        if tier == 1 and len(collected) >= min(max_papers, 15):
+            break
+
+    return collected[:max_papers]
 
 
+def fetch_xml_batches(db: str, ids: List[str], has_api_key: bool, batch_size: int = 50) -> List[ET.Element]:
+    roots: List[ET.Element] = []
+    for i in range(0, len(ids), batch_size):
+        chunk = ids[i : i + batch_size]
+        xml_bytes = throttled_entrez_call(
+            Entrez.efetch,
+            has_api_key=has_api_key,
+            db=db,
+            id=",".join(chunk),
+            retmode="xml",
+        )
+        roots.append(ET.fromstring(xml_bytes))
+    return roots
+
+
+# =====================================================================
+# XML Parsers for PubMed and PubMed Central (PMC)
+# =====================================================================
 def extract_author_email_from_note(
     note_text: str,
     target_surname: str,
     target_given: str,
-    coauthor_surnames: List[str],
+    coauthors: List[Tuple[str, str]],
 ) -> List[str]:
-    """
-    Extract email(s) belonging to the target author inside a <corresp> or <fn> block,
-    handling single-author correspondence notes, long address blocks, and multi-author
-    shared correspondence blocks without bleeding across co-authors.
-    """
-    all_emails = extract_emails(note_text)
+    """Extract email(s) belonging specifically to the target author from a correspondence note."""
+    all_emails = EMAIL_REGEX.findall(note_text)
     if not all_emails:
         return []
 
-    s_tokens = tokenize_name(target_surname)
-    g_tokens = tokenize_name(target_given)
-    if not s_tokens:
-        return []
+    full_display = normalize_text(f"{target_given} {target_surname}")
+    surname_tokens = tokenize_name(target_surname)
+    given_tokens = tokenize_name(target_given)
 
+    # Check if the target author is mentioned anywhere in the note
     note_lower = note_text.lower()
-    # Match any surname token (handles hyphenated surnames like Shishido-Hara)
-    surname_pattern = "|".join(re.escape(tok) for tok in s_tokens if len(tok) > 1)
-    if not surname_pattern:
-        surname_pattern = re.escape(s_tokens[0])
+    author_mentioned = False
+    search_patterns: List[str] = []
 
-    matches = list(re.finditer(rf"\b(?:{surname_pattern})\b", note_lower))
-    if not matches:
-        # Also check initials pattern like "Y.S.-H." or "T.O."
-        if g_tokens and s_tokens:
-            initials_regex = (
-                re.escape(g_tokens[0][0])
-                + r"\.?\s*"
-                + r"[-.]?\s*".join(re.escape(st[0]) for st in s_tokens)
-                + r"\.?"
-            )
-            matches = list(re.finditer(initials_regex, note_lower))
-
-    if not matches:
-        return []
-
-    # If the note contains only one email and mentions the target author, assign directly
-    if len(all_emails) == 1:
-        return all_emails
-
-    # Build a stop-pattern for co-author surnames so we don't bleed into the next author's email
-    other_tokens = set()
-    target_set = set(s_tokens)
-    for cs in coauthor_surnames:
-        for tok in tokenize_name(cs):
-            if len(tok) > 2 and tok not in target_set:
-                other_tokens.add(tok)
-
-    coauthor_stop_re = (
-        re.compile(r"\b(?:" + "|".join(re.escape(t) for t in sorted(other_tokens)) + r")\b", re.I)
-        if other_tokens
-        else None
-    )
-
-    extracted = []
-    seen = set()
-
-    for m in matches:
-        # Look up to 500 chars after the author's name (handles long postal/tel/fax blocks)
-        after_slice = note_text[m.end() : m.end() + 500]
-        # Stop at semicolon or next co-author surname if an email already appeared or another author starts
-        semi_idx = after_slice.find(";")
-        if semi_idx != -1 and extract_emails(after_slice[:semi_idx]):
-            after_slice = after_slice[:semi_idx]
-
-        if coauthor_stop_re:
-            co_m = coauthor_stop_re.search(after_slice)
-            if co_m:
-                after_slice = after_slice[: co_m.start()]
-
-        slice_emails = extract_emails(after_slice)
-        if not slice_emails:
-            # Fallback: check immediately preceding 120 chars (e.g., "email@domain.com (T. Ogura)")
-            before_start = max(0, m.start() - 120)
-            before_slice = note_text[before_start : m.start()]
-            if coauthor_stop_re:
-                co_matches = list(coauthor_stop_re.finditer(before_slice))
-                if co_matches:
-                    before_slice = before_slice[co_matches[-1].end() :]
-            slice_emails = extract_emails(before_slice)
-
-        for em in slice_emails:
-            if em.lower() not in seen:
-                seen.add(em.lower())
-                extracted.append(em)
-
-    return extracted
-
-
-# ---------------------------------------------------------------------------
-# Query Builders & Tiered NCBI Search
-# ---------------------------------------------------------------------------
-def build_tiered_queries(db: str, author_name: str, affiliation: str) -> List[str]:
-    """
-    Build prioritized NCBI queries:
-      Tier 1: Full given name + surname (with hyphen/compound surname wildcard support)
-      Tier 2: Surname + first initial (with compound surname wildcard support)
-      Tier 3: Broad token AND fallback
-    """
-    tokens = tokenize_name(author_name)
-    aff_clean = (affiliation or "").strip()
-    aff_clause = f' AND ("{aff_clean}"[Affiliation] OR {aff_clean}[Affiliation])' if aff_clean else ""
-
-    if not tokens:
-        return []
-
-    if len(tokens) == 1:
-        s = tokens[0]
-        return [f"({s}[Author] OR {s}*[Author]){aff_clause}"]
-
-    first_token = tokens[0]
-    first_initial = first_token[0]
-    surname_token = tokens[-1]
-
-    queries: List[str] = []
-
-    if db == "pubmed":
-        # Tier 1: PubMed [fau] indexes "Surname, Forename" (and "Surname-Compound, Forename")
-        t1_author = (
-            f'("{surname_token}, {first_token}"[fau] OR '
-            f'({surname_token}*[fau] AND {first_token}[fau]))'
-        )
-        queries.append(f"{t1_author}{aff_clause}")
-
-        # Tier 2: Initial-based fallback (including compound surname wildcard)
-        t2_author = (
-            f'("{surname_token} {first_initial}"[Author] OR '
-            f'{surname_token}* {first_initial}[Author])'
-        )
-        queries.append(f"{t2_author}{aff_clause}")
-    else:
-        # PMC: Tier 1 full given name + surname token search
-        t1_author = (
-            f'("{first_token} {surname_token}"[Author] OR '
-            f'({first_token}[Author] AND ({surname_token}[Author] OR {surname_token}*[Author])))'
-        )
-        queries.append(f"{t1_author}{aff_clause}")
-
-        # Tier 2: PMC standard "Surname Initial" + compound surname wildcard
-        t2_author = (
-            f'("{surname_token} {first_initial}"[Author] OR '
-            f'{surname_token}* {first_initial}[Author])'
-        )
-        queries.append(f"{t2_author}{aff_clause}")
-
-    # Tier 3: Broad fallback across all fields if prior tiers under-fetch
-    t3_author = f"({first_token} AND {surname_token}*)"
-    queries.append(f"{t3_author}{aff_clause}")
-
-    return queries
-
-
-def fetch_ids_tiered(db: str, author_name: str, affiliation: str, max_papers: int) -> List[str]:
-    """Fetch deduplicated NCBI IDs across prioritized query tiers up to max_papers."""
-    queries = build_tiered_queries(db, author_name, affiliation)
-    collected_ids: List[str] = []
-    seen = set()
-
-    for idx, query in enumerate(queries):
-        if len(collected_ids) >= max_papers:
-            break
-        # Only run Tier 3 broad fallback if Tier 1 + Tier 2 yielded fewer than 5 results
-        if idx == 2 and len(collected_ids) >= 5:
-            break
-
-        remaining = max_papers - len(collected_ids)
-        handle = throttled_entrez_call(
-            Entrez.esearch,
-            db=db,
-            term=query,
-            retmax=remaining,
-            sort="relevance",
-        )
-        record = Entrez.read(handle)
-        handle.close()
-
-        for doc_id in record.get("IdList", []):
-            if doc_id not in seen:
-                seen.add(doc_id)
-                collected_ids.append(doc_id)
-
-    return collected_ids[:max_papers]
-
-
-# ---------------------------------------------------------------------------
-# XML Parsers for PubMed & PMC
-# ---------------------------------------------------------------------------
-def parse_pubmed_xml(
-    xml_bytes: bytes,
-    query_name: str,
-    query_aff: str,
-) -> List[Dict[str, str]]:
-    """Parse PubMed efetch XML and extract matching authors, affiliations, and emails."""
-    results: List[Dict[str, str]] = []
-    root = ET.fromstring(xml_bytes)
-
-    for article in root.findall(".//PubmedArticle"):
-        pmid = (article.findtext(".//MedlineCitation/PMID") or "").strip()
-        title = "".join(article.find(".//ArticleTitle").itertext()).strip() if article.find(".//ArticleTitle") is not None else "Untitled"
-
-        # Publication Date
-        pub_year = (
-            article.findtext(".//Journal/JournalIssue/PubDate/Year")
-            or article.findtext(".//Journal/JournalIssue/PubDate/MedlineDate")
-            or ""
-        ).strip()
-        pub_month = (article.findtext(".//Journal/JournalIssue/PubDate/Month") or "").strip()
-        pub_date = f"{pub_year} {pub_month}".strip() or "N/A"
-
-        # Canonical Identifiers
-        doi = ""
-        pmcid = ""
-        for aid in article.findall(".//PubmedData/ArticleIdList/ArticleId"):
-            id_type = aid.attrib.get("IdType", "")
-            val = (aid.text or "").strip()
-            if id_type == "doi":
-                doi = val
-            elif id_type == "pmc":
-                pmcid = val
-
-        url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
-        canonical_id = doi.lower() if doi else (pmcid.upper() if pmcid else f"PMID:{pmid}")
-
-        for author in article.findall(".//AuthorList/Author"):
-            surname = (author.findtext("LastName") or "").strip()
-            fore_name = (author.findtext("ForeName") or author.findtext("Initials") or "").strip()
-            if not surname:
-                continue
-
-            if not is_name_match(query_name, surname, fore_name):
-                continue
-
-            aff_texts = [
-                "".join(aff.itertext()).strip()
-                for aff in author.findall(".//AffiliationInfo/Affiliation")
-                if "".join(aff.itertext()).strip()
+    if full_display:
+        search_patterns.append(re.escape(full_display))
+    if surname_tokens and given_tokens:
+        s_pat = re.escape(surname_tokens[0])
+        g_pat = re.escape(given_tokens[0])
+        g_init = re.escape(given_tokens[0][0])
+        search_patterns.extend(
+            [
+                rf"\b{g_pat}\s+(?:[A-Z]\.\s*)?{s_pat}\b",
+                rf"\b{s_pat}[,\s]+{g_pat}\b",
+                rf"\b{g_init}\.\s*{s_pat}\b",
+                rf"\b{s_pat}\s+{g_init}\b",
             ]
+        )
 
-            if not is_affiliation_match(query_aff, aff_texts):
-                continue
+    for pat in search_patterns:
+        if re.search(pat, note_text, flags=re.IGNORECASE):
+            author_mentioned = True
+            break
 
-            emails: List[str] = []
-            seen_em = set()
-            clean_affs: List[str] = []
-            for aff_t in aff_texts:
-                for em in extract_emails(aff_t):
-                    if em.lower() not in seen_em:
-                        seen_em.add(em.lower())
-                        emails.append(em)
-                # Keep clean affiliation text for display
-                clean_affs.append(aff_t)
+    # If the note only contains a single email and mentions this author, return it directly
+    unique_note_emails = list(dict.fromkeys(all_emails))
+    if len(unique_note_emails) == 1 and author_mentioned:
+        return unique_note_emails
 
-            if not emails:
-                continue
-
-            full_author_display = f"{fore_name} {surname}".strip()
-            results.append(
-                {
-                    "canonical_id": canonical_id,
-                    "Author": full_author_display,
-                    "Email": "; ".join(emails),
-                    "Affiliation": " | ".join(clean_affs) if clean_affs else "N/A",
-                    "Publication Title": title,
-                    "Pub Date": pub_date,
-                    "Source": "PubMed",
-                    "URL": url,
-                }
-            )
-
-    return results
-
-
-def parse_pmc_xml(
-    xml_bytes: bytes,
-    query_name: str,
-    query_aff: str,
-) -> List[Dict[str, str]]:
-    """Parse PMC efetch JATS XML and extract matching authors, affiliations, and emails."""
-    results: List[Dict[str, str]] = []
-    root = ET.fromstring(xml_bytes)
-
-    for article in root.findall(".//article"):
-        front = article.find(".//front")
-        if front is None:
+    # Otherwise, isolate the segment after the target author's name up to the next co-author or semicolon
+    coauthor_patterns: List[str] = []
+    for co_sur, co_giv in coauthors:
+        if co_sur == target_surname and co_giv == target_given:
             continue
+        co_full = normalize_text(f"{co_giv} {co_sur}")
+        if co_full:
+            coauthor_patterns.append(re.escape(co_full))
+        co_s = tokenize_name(co_sur)
+        co_g = tokenize_name(co_giv)
+        if co_s and co_g:
+            coauthor_patterns.append(rf"\b{re.escape(co_g[0][0])}\.\s*{re.escape(co_s[0])}\b")
+            coauthor_patterns.append(rf"\b{re.escape(co_s[0])}\s+{re.escape(co_g[0][0])}\b")
 
-        # Identifiers
-        pmcid = ""
-        pmid = ""
-        doi = ""
-        for aid in front.findall(".//article-meta/article-id"):
-            pub_id_type = aid.attrib.get("pub-id-type", "")
-            val = (aid.text or "").strip()
-            if pub_id_type == "pmc":
-                pmcid = val if val.upper().startswith("PMC") else f"PMC{val}"
-            elif pub_id_type == "pmid":
-                pmid = val
-            elif pub_id_type == "doi":
-                doi = val
+    matched_emails: List[str] = []
+    for pat in search_patterns:
+        for m in re.finditer(pat, note_text, flags=re.IGNORECASE):
+            window = note_text[m.end() : m.end() + 500]
+            # Stop at semicolon if an email already appeared before it
+            semi_idx = window.find(";")
+            if semi_idx != -1 and EMAIL_REGEX.search(window[:semi_idx]):
+                window = window[:semi_idx]
+            # Stop if another co-author's name appears
+            earliest_co = len(window)
+            for co_pat in coauthor_patterns:
+                co_m = re.search(co_pat, window, flags=re.IGNORECASE)
+                if co_m and co_m.start() < earliest_co:
+                    earliest_co = co_m.start()
+            window = window[:earliest_co]
+            for em in EMAIL_REGEX.findall(window):
+                if em not in matched_emails:
+                    matched_emails.append(em)
 
-        title_el = front.find(".//article-meta/title-group/article-title")
-        title = "".join(title_el.itertext()).strip() if title_el is not None else "Untitled"
+    return matched_emails
 
-        # Publication Date
-        pub_date_el = front.find(".//article-meta/pub-date[@pub-type='epub']") or front.find(
-            ".//article-meta/pub-date"
-        )
-        pub_date = "N/A"
-        if pub_date_el is not None:
-            y = (pub_date_el.findtext("year") or "").strip()
-            m = (pub_date_el.findtext("month") or "").strip()
-            pub_date = f"{y}-{m.zfill(2)}" if (y and m.isdigit()) else (f"{y} {m}".strip() or "N/A")
 
-        url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/" if pmcid else (
-            f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
-        )
-        canonical_id = doi.lower() if doi else (pmcid.upper() if pmcid else f"PMID:{pmid}")
+def parse_pubmed_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> List[Dict]:
+    records: List[Dict] = []
 
-        # Build lookup maps for <aff id="..."> and <corresp id="..."> / <fn id="...">
-        aff_map: Dict[str, str] = {}
-        for aff in front.findall(".//aff"):
-            aff_id = aff.attrib.get("id", "")
-            aff_txt = re.sub(r"\s+", " ", "".join(aff.itertext())).strip()
-            if aff_id and aff_txt:
-                aff_map[aff_id] = aff_txt
+    for root in roots:
+        for article in root.findall(".//PubmedArticle"):
+            pmid = normalize_text(article.findtext(".//MedlineCitation/PMID", ""))
+            title = normalize_text("".join(article.find(".//ArticleTitle").itertext())) if article.find(".//ArticleTitle") is not None else ""
+            journal = normalize_text(article.findtext(".//Journal/Title", ""))
 
-        note_map: Dict[str, str] = {}
-        all_notes: List[str] = []
-        for note_el in front.findall(".//corresp") + front.findall(".//author-notes//fn"):
-            nid = note_el.attrib.get("id", "")
-            ntxt = re.sub(r"\s+", " ", "".join(note_el.itertext())).strip()
-            if ntxt:
-                all_notes.append(ntxt)
-                if nid:
-                    note_map[nid] = ntxt
+            pub_year = (
+                article.findtext(".//JournalIssue/PubDate/Year")
+                or article.findtext(".//ArticleDate/Year")
+                or ""
+            )
+            pub_month = (
+                article.findtext(".//JournalIssue/PubDate/Month")
+                or article.findtext(".//ArticleDate/Month")
+                or ""
+            )
+            pub_date = normalize_text(f"{pub_year} {pub_month}")
 
-        # Collect all author surnames on the article to prevent cross-author email bleed
-        all_contribs = front.findall(".//contrib-group/contrib[@contrib-type='author']")
-        coauthor_surnames = [
-            (c.findtext(".//name/surname") or "").strip()
-            for c in all_contribs
-            if (c.findtext(".//name/surname") or "").strip()
-        ]
+            doi = ""
+            pmcid = ""
+            for aid in article.findall(".//PubmedData/ArticleIdList/ArticleId"):
+                id_type = aid.attrib.get("IdType", "")
+                if id_type == "doi" and aid.text:
+                    doi = normalize_text(aid.text)
+                elif id_type == "pmc" and aid.text:
+                    pmcid = normalize_text(aid.text)
 
-        for contrib in all_contribs:
-            surname = (contrib.findtext(".//name/surname") or "").strip()
-            given_names = (contrib.findtext(".//name/given-names") or "").strip()
-            if not surname:
-                continue
+            url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
+            canonical_key = f"doi:{doi.lower()}" if doi else (f"pmid:{pmid}" if pmid else f"title:{title.lower()}")
 
-            if not is_name_match(query_name, surname, given_names):
-                continue
+            for author in article.findall(".//AuthorList/Author"):
+                surname = normalize_text(author.findtext("LastName", ""))
+                given_names = normalize_text(author.findtext("ForeName", ""))
+                if not is_name_match(query_name, surname, given_names):
+                    continue
 
-            # Gather author affiliations via xref or inline <aff>
-            author_affs: List[str] = []
-            for xref in contrib.findall(".//xref[@ref-type='aff']"):
-                rid = xref.attrib.get("rid", "")
-                for single_rid in rid.split():
-                    if single_rid in aff_map and aff_map[single_rid] not in author_affs:
-                        author_affs.append(aff_map[single_rid])
+                raw_affs = [
+                    normalize_text("".join(aff.itertext()))
+                    for aff in author.findall(".//AffiliationInfo/Affiliation")
+                ]
+                if not is_affiliation_match(query_aff, raw_affs):
+                    continue
 
-            for inline_aff in contrib.findall(".//aff"):
-                itxt = re.sub(r"\s+", " ", "".join(inline_aff.itertext())).strip()
-                if itxt and itxt not in author_affs:
-                    author_affs.append(itxt)
+                emails: List[str] = []
+                clean_affs: List[str] = []
+                for raw_aff in raw_affs:
+                    for em in EMAIL_REGEX.findall(raw_aff):
+                        if em not in emails:
+                            emails.append(em)
+                    cleaned = clean_affiliation_text(raw_aff)
+                    if cleaned and cleaned not in clean_affs:
+                        clean_affs.append(cleaned)
 
-            # Fallback: if article has only 1 affiliation total, associate it
-            if not author_affs and len(aff_map) == 1:
-                author_affs.extend(aff_map.values())
+                if not emails:
+                    continue
 
-            if not is_affiliation_match(query_aff, author_affs):
-                continue
+                records.append(
+                    {
+                        "canonical_key": canonical_key,
+                        "source": "PubMed",
+                        "author": normalize_text(f"{given_names} {surname}"),
+                        "emails": emails,
+                        "affiliation": " | ".join(clean_affs),
+                        "title": title,
+                        "journal": journal,
+                        "date": pub_date,
+                        "pmid": pmid,
+                        "pmcid": pmcid,
+                        "doi": doi,
+                        "url": url,
+                    }
+                )
 
-            # Extract emails from:
-            # 1. Direct <email> child inside <contrib>
-            # 2. Linked <xref ref-type="corresp"> or <xref ref-type="fn">
-            # 3. Inline affiliation text
-            # 4. All <corresp>/<fn> notes matched by author name (handles shared/unlinked notes)
-            emails: List[str] = []
-            seen_em = set()
+    return records
 
-            def add_emails(candidates: List[str]):
-                for em in candidates:
-                    if em.lower() not in seen_em:
-                        seen_em.add(em.lower())
-                        emails.append(em)
 
-            for em_el in contrib.findall(".//email"):
-                add_emails(extract_emails("".join(em_el.itertext())))
+def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> List[Dict]:
+    records: List[Dict] = []
 
-            for xref in contrib.findall(".//xref"):
-                ref_type = xref.attrib.get("ref-type", "")
-                if ref_type in ("corresp", "fn", "author-notes"):
-                    for single_rid in xref.attrib.get("rid", "").split():
-                        if single_rid in note_map:
-                            ntxt = note_map[single_rid]
-                            note_emails = extract_emails(ntxt)
-                            # If linked note has multiple emails (shared corresp), isolate by author name
-                            if len(note_emails) > 1:
-                                isolated = extract_author_email_from_note(
-                                    ntxt, surname, given_names, coauthor_surnames
-                                )
-                                add_emails(isolated if isolated else note_emails)
-                            else:
-                                add_emails(note_emails)
+    for root in roots:
+        for article in root.findall(".//article"):
+            title_el = article.find(".//front//title-group/article-title")
+            title = normalize_text("".join(title_el.itertext())) if title_el is not None else ""
+            journal = normalize_text(article.findtext(".//front//journal-title", ""))
 
-            for aff_t in author_affs:
-                add_emails(extract_emails(aff_t))
+            pub_date_el = article.find(".//front//pub-date[@pub-type='epub']") or article.find(".//front//pub-date")
+            pub_year = pub_date_el.findtext("year", "") if pub_date_el is not None else ""
+            pub_month = pub_date_el.findtext("month", "") if pub_date_el is not None else ""
+            pub_date = normalize_text(f"{pub_year} {pub_month}")
 
-            if not emails:
-                for ntxt in all_notes:
-                    add_emails(
-                        extract_author_email_from_note(
-                            ntxt, surname, given_names, coauthor_surnames
-                        )
-                    )
+            pmid = ""
+            pmcid = ""
+            doi = ""
+            for aid in article.findall(".//front//article-meta/article-id"):
+                id_type = aid.attrib.get("pub-id-type", "")
+                val = normalize_text(aid.text or "")
+                if id_type == "pmid":
+                    pmid = val
+                elif id_type in ("pmc", "pmcid"):
+                    pmcid = val if val.startswith("PMC") else f"PMC{val}"
+                elif id_type == "doi":
+                    doi = val
 
-            if not emails:
-                continue
-
-            full_author_display = f"{given_names} {surname}".strip()
-            results.append(
-                {
-                    "canonical_id": canonical_id,
-                    "Author": full_author_display,
-                    "Email": "; ".join(emails),
-                    "Affiliation": " | ".join(author_affs) if author_affs else "N/A",
-                    "Publication Title": title,
-                    "Pub Date": pub_date,
-                    "Source": "PMC",
-                    "URL": url,
-                }
+            url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/" if pmcid else ""
+            canonical_key = (
+                f"doi:{doi.lower()}"
+                if doi
+                else (f"pmid:{pmid}" if pmid else (f"pmc:{pmcid}" if pmcid else f"title:{title.lower()}"))
             )
 
-    return results
+            # Build lookup maps for affiliations and correspondence notes
+            aff_map: Dict[str, str] = {}
+            for aff_el in article.findall(".//front//aff"):
+                aff_id = aff_el.attrib.get("id", "")
+                aff_txt = normalize_text("".join(aff_el.itertext()))
+                if aff_id:
+                    aff_map[aff_id] = aff_txt
+
+            corresp_map: Dict[str, str] = {}
+            all_notes: List[str] = []
+            for note_el in article.findall(".//front//author-notes/corresp") + article.findall(".//front//author-notes/fn"):
+                note_id = note_el.attrib.get("id", "")
+                note_txt = normalize_text("".join(note_el.itertext()))
+                if note_id:
+                    corresp_map[note_id] = note_txt
+                if note_txt:
+                    all_notes.append(note_txt)
+
+            # Gather all co-authors first so multi-author correspondence blocks can be split cleanly
+            contrib_authors: List[Tuple[ET.Element, str, str]] = []
+            for contrib in article.findall(".//front//contrib-group/contrib[@contrib-type='author']"):
+                sur = normalize_text(contrib.findtext(".//name/surname", ""))
+                giv = normalize_text(contrib.findtext(".//name/given-names", ""))
+                contrib_authors.append((contrib, sur, giv))
+
+            coauthor_names = [(s, g) for _, s, g in contrib_authors]
+
+            for contrib, surname, given_names in contrib_authors:
+                if not is_name_match(query_name, surname, given_names):
+                    continue
+
+                raw_affs: List[str] = []
+                linked_corresp_texts: List[str] = []
+
+                for xref in contrib.findall(".//xref"):
+                    ref_type = xref.attrib.get("ref-type", "")
+                    rid = xref.attrib.get("rid", "")
+                    for single_id in rid.split():
+                        if ref_type == "aff" and single_id in aff_map:
+                            raw_affs.append(aff_map[single_id])
+                        elif ref_type in ("corresp", "fn") and single_id in corresp_map:
+                            linked_corresp_texts.append(corresp_map[single_id])
+
+                # Also capture inline <aff> or <email> inside <contrib>
+                for inline_aff in contrib.findall(".//aff"):
+                    raw_affs.append(normalize_text("".join(inline_aff.itertext())))
+
+                if not raw_affs and aff_map:
+                    raw_affs = list(aff_map.values())
+
+                if not is_affiliation_match(query_aff, raw_affs):
+                    continue
+
+                emails: List[str] = []
+                for inline_em in contrib.findall(".//email"):
+                    em_txt = normalize_text(inline_em.text or "")
+                    for em in EMAIL_REGEX.findall(em_txt):
+                        if em not in emails:
+                            emails.append(em)
+
+                # Check linked <corresp> notes (splitting if shared with co-authors)
+                for c_txt in linked_corresp_texts:
+                    note_emails = EMAIL_REGEX.findall(c_txt)
+                    if len(set(note_emails)) == 1:
+                        if note_emails[0] not in emails:
+                            emails.append(note_emails[0])
+                    else:
+                        for em in extract_author_email_from_note(c_txt, surname, given_names, coauthor_names):
+                            if em not in emails:
+                                emails.append(em)
+
+                # Check emails embedded directly in the author's affiliation text
+                for raw_aff in raw_affs:
+                    for em in EMAIL_REGEX.findall(raw_aff):
+                        if em not in emails:
+                            emails.append(em)
+
+                # Scan all <corresp>/<fn> notes by author name when still unmatched
+                if not emails:
+                    for n_txt in all_notes:
+                        for em in extract_author_email_from_note(n_txt, surname, given_names, coauthor_names):
+                            if em not in emails:
+                                emails.append(em)
+
+                if not emails:
+                    continue
+
+                clean_affs: List[str] = []
+                for raw_aff in raw_affs:
+                    cleaned = clean_affiliation_text(raw_aff)
+                    if cleaned and cleaned not in clean_affs:
+                        clean_affs.append(cleaned)
+
+                records.append(
+                    {
+                        "canonical_key": canonical_key,
+                        "source": "PMC",
+                        "author": normalize_text(f"{given_names} {surname}"),
+                        "emails": emails,
+                        "affiliation": " | ".join(clean_affs),
+                        "title": title,
+                        "journal": journal,
+                        "date": pub_date,
+                        "pmid": pmid,
+                        "pmcid": pmcid,
+                        "doi": doi,
+                        "url": url,
+                    }
+                )
+
+    return records
 
 
-# ---------------------------------------------------------------------------
-# Cached Search Orchestrator
-# ---------------------------------------------------------------------------
+# =====================================================================
+# Cached Search Orchestrator & Deduplication
+# =====================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def search_ncbi_author_emails(
     author_name: str,
     affiliation: str,
-    max_papers: int = 100,
-) -> List[Dict[str, str]]:
-    """Search both PubMed and PMC, parse XML in batches, and deduplicate results."""
-    all_rows: List[Dict[str, str]] = []
+    max_papers: int,
+    has_api_key: bool,
+) -> List[Dict]:
+    pubmed_ids = fetch_ids_tiered("pubmed", author_name, affiliation, max_papers, has_api_key)
+    pmc_ids = fetch_ids_tiered("pmc", author_name, affiliation, max_papers, has_api_key)
 
-    for db, parser_fn in (("pubmed", parse_pubmed_xml), ("pmc", parse_pmc_xml)):
-        doc_ids = fetch_ids_tiered(db, author_name, affiliation, max_papers)
-        if not doc_ids:
-            continue
+    pubmed_roots = fetch_xml_batches("pubmed", pubmed_ids, has_api_key) if pubmed_ids else []
+    pmc_roots = fetch_xml_batches("pmc", pmc_ids, has_api_key) if pmc_ids else []
 
-        # Fetch in batches of 50 to avoid large payload timeouts
-        batch_size = 50
-        for start in range(0, len(doc_ids), batch_size):
-            batch_ids = doc_ids[start : start + batch_size]
-            handle = throttled_entrez_call(
-                Entrez.efetch,
-                db=db,
-                id=",".join(batch_ids),
-                rettype="xml",
-                retmode="xml",
-            )
-            xml_data = handle.read()
-            handle.close()
-            if isinstance(xml_data, str):
-                xml_data = xml_data.encode("utf-8")
+    pubmed_records = parse_pubmed_xml(pubmed_roots, author_name, affiliation)
+    pmc_records = parse_pmc_xml(pmc_roots, author_name, affiliation)
 
-            parsed = parser_fn(xml_data, author_name, affiliation)
-            all_rows.extend(parsed)
-
-    # Deduplicate by (canonical_id, normalized_email), merging Source labels if found in both
-    deduped: Dict[Tuple[str, str], Dict[str, str]] = {}
-    for row in all_rows:
-        key = (row["canonical_id"], row["Email"].lower())
-        if key not in deduped:
-            deduped[key] = dict(row)
+    merged: Dict[str, Dict] = {}
+    for rec in pubmed_records + pmc_records:
+        key = rec["canonical_key"]
+        if key not in merged:
+            merged[key] = rec
         else:
-            existing = deduped[key]
-            if row["Source"] not in existing["Source"]:
-                existing["Source"] = f"{existing['Source']} + {row['Source']}"
-            # Prefer PMC full-text URL if available, and richer affiliation if N/A
-            if row["Source"] == "PMC" and row["URL"]:
-                existing["URL"] = row["URL"]
-            if existing["Affiliation"] == "N/A" and row["Affiliation"] != "N/A":
-                existing["Affiliation"] = row["Affiliation"]
+            existing = merged[key]
+            if rec["source"] not in existing["source"]:
+                existing["source"] = f"{existing['source']} + {rec['source']}"
+            for em in rec["emails"]:
+                if em not in existing["emails"]:
+                    existing["emails"].append(em)
+            if not existing["affiliation"] and rec["affiliation"]:
+                existing["affiliation"] = rec["affiliation"]
+            if not existing["pmcid"] and rec["pmcid"]:
+                existing["pmcid"] = rec["pmcid"]
+            if not existing["pmid"] and rec["pmid"]:
+                existing["pmid"] = rec["pmid"]
+            if rec["source"] == "PMC" and rec["url"]:
+                existing["url"] = rec["url"]
 
-    final_rows = []
-    for item in deduped.values():
-        item.pop("canonical_id", None)
-        final_rows.append(item)
-
-    return final_rows
-
-
-def rows_to_csv_bytes(rows: List[Dict[str, str]]) -> bytes:
-    """Serialize result rows to UTF-8 CSV bytes using standard library csv."""
-    if not rows:
-        return b""
-    fieldnames = ["Author", "Email", "Affiliation", "Publication Title", "Pub Date", "Source", "URL"]
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
-    writer.writeheader()
-    writer.writerows(rows)
-    return buf.getvalue().encode("utf-8")
+    return list(merged.values())
 
 
-# ---------------------------------------------------------------------------
-# Session State & Callbacks
-# ---------------------------------------------------------------------------
+def build_csv_bytes(rows: List[Dict]) -> bytes:
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Author", "Email(s)", "Affiliation", "Source", "Date", "Journal", "Title", "PMID", "PMCID", "DOI", "URL"])
+    for r in rows:
+        writer.writerow(
+            [
+                r["author"],
+                "; ".join(r["emails"]),
+                r["affiliation"],
+                r["source"],
+                r["date"],
+                r["journal"],
+                r["title"],
+                r["pmid"],
+                r["pmcid"],
+                r["doi"],
+                r["url"],
+            ]
+        )
+    return output.getvalue().encode("utf-8")
+
+
+# =====================================================================
+# Session State & UI Callbacks
+# =====================================================================
 if "author_input" not in st.session_state:
     st.session_state["author_input"] = ""
 if "affiliation_input" not in st.session_state:
     st.session_state["affiliation_input"] = ""
 if "max_papers_input" not in st.session_state:
     st.session_state["max_papers_input"] = 100
-if "last_search_click_ts" not in st.session_state:
-    st.session_state["last_search_click_ts"] = 0.0
+if "last_search_time" not in st.session_state:
+    st.session_state["last_search_time"] = 0.0
 if "search_results" not in st.session_state:
     st.session_state["search_results"] = None
-if "last_query_meta" not in st.session_state:
-    st.session_state["last_query_meta"] = None
-if "cooldown_warning" not in st.session_state:
-    st.session_state["cooldown_warning"] = False
+if "last_searched_author" not in st.session_state:
+    st.session_state["last_searched_author"] = ""
 
 
-def clear_inputs():
-    """Reset input fields."""
+def clear_inputs_and_results() -> None:
     st.session_state["author_input"] = ""
     st.session_state["affiliation_input"] = ""
     st.session_state["max_papers_input"] = 100
-    st.session_state["cooldown_warning"] = False
+    st.session_state["search_results"] = None
+    st.session_state["last_searched_author"] = ""
 
 
-# ---------------------------------------------------------------------------
-# Streamlit UI
-# ---------------------------------------------------------------------------
+# =====================================================================
+# Main Streamlit UI
+# =====================================================================
 st.title("🔬 NCBI Author Email Finder")
-st.caption(
-    "Search both **PubMed** and **PubMed Central (PMC)** for author contact emails, "
-    "affiliations, publication dates, and direct article links."
-)
+st.caption("Search PubMed and PubMed Central (PMC) for corresponding author email addresses.")
+
+creds_ok, api_key_val = configure_entrez()
+has_api_key = bool(api_key_val)
+
+if not creds_ok:
+    st.error(
+        "Missing `NCBI_EMAIL` in Streamlit Secrets. Add `NCBI_EMAIL = \"you@example.com\"` "
+        "in `.streamlit/secrets.toml` (local) or **Settings → Secrets** (Streamlit Community Cloud)."
+    )
+    st.stop()
 
 col_name, col_aff = st.columns(2)
 with col_name:
     author_name = st.text_input(
         "Author Name *",
         key="author_input",
-        placeholder="e.g., Takashi Ogura or Yukiko Shishido",
+        placeholder="e.g., Takashi Ogura",
     )
 with col_aff:
     affiliation = st.text_input(
         "Affiliation (Optional)",
         key="affiliation_input",
-        placeholder="e.g., Kindai University or Kawasaki",
+        placeholder="e.g., St. Marianna University or Tokyo",
     )
 
 max_papers = st.slider(
-    "Max articles to inspect per database (PubMed & PMC)",
-    min_value=20,
+    "Max articles to inspect per database",
+    min_value=10,
     max_value=300,
-    step=20,
+    step=10,
     key="max_papers_input",
 )
 
-# Symmetrical 50% / 50% Search and Clear buttons
-btn_col1, btn_col2 = st.columns(2)
-with btn_col1:
-    search_clicked = st.button("🔍 Search", type="primary", use_container_width=True)
-with btn_col2:
-    st.button("🧹 Clear", on_click=clear_inputs, use_container_width=True)
+now = time.monotonic()
+seconds_since_last = now - st.session_state["last_search_time"]
+is_locked = seconds_since_last < SEARCH_COOLDOWN_SECONDS
 
-# 1-second temporary button lock / cooldown guard
-SEARCH_COOLDOWN_SECONDS = 5.0
+btn_col_search, btn_col_clear = st.columns(2)
+with btn_col_search:
+    search_clicked = st.button(
+        "🔍 Search",
+        type="primary",
+        use_container_width=True,
+        disabled=is_locked,
+    )
+with btn_col_clear:
+    st.button(
+        "🧹 Clear",
+        use_container_width=True,
+        on_click=clear_inputs_and_results,
+    )
 
 if search_clicked:
-    now_ts = time.monotonic()
-    elapsed = now_ts - st.session_state["last_search_click_ts"]
-    if elapsed < SEARCH_COOLDOWN_SECONDS:
-        st.session_state["cooldown_warning"] = True
+    if not author_name.strip():
+        st.warning("Please enter an author name before searching.")
     else:
-        st.session_state["last_search_click_ts"] = now_ts
-        st.session_state["cooldown_warning"] = False
-        if not author_name.strip():
-            st.warning("Please enter an **Author Name** before searching.")
-        else:
-            with st.spinner("Searching PubMed and PubMed Central..."):
-                try:
-                    results = search_ncbi_author_emails(
-                        author_name.strip(),
-                        affiliation.strip(),
-                        max_papers,
-                    )
-                    st.session_state["search_results"] = results
-                    st.session_state["last_query_meta"] = (
-                        author_name.strip(),
-                        affiliation.strip(),
-                    )
-                except Exception as exc:
-                    st.error(f"NCBI search failed: {exc}")
+        st.session_state["last_search_time"] = time.monotonic()
+        with st.spinner(f"Searching PubMed and PMC for **{author_name.strip()}**..."):
+            try:
+                results = search_ncbi_author_emails(
+                    author_name=author_name.strip(),
+                    affiliation=affiliation.strip(),
+                    max_papers=max_papers,
+                    has_api_key=has_api_key,
+                )
+                st.session_state["search_results"] = results
+                st.session_state["last_searched_author"] = author_name.strip()
+            except Exception as exc:
+                st.error(f"NCBI search failed: {exc}")
 
-if st.session_state.get("cooldown_warning"):
-    st.toast("⏳ Search temporarily locked (1s cooldown) to prevent duplicate requests.")
-
-# Render Results
-results = st.session_state.get("search_results")
-meta = st.session_state.get("last_query_meta")
-
-if results is not None and meta is not None:
-    q_author, q_aff = meta
-    st.divider()
+results = st.session_state["search_results"]
+if results is not None:
     if not results:
-        st.info(
-            f"No publicly listed emails found for **{q_author}**"
-            + (f" matching affiliation **{q_aff}**" if q_aff else "")
-            + "."
-        )
+        st.info(f"No public author emails found for **{st.session_state['last_searched_author']}**.")
     else:
-        unique_emails = sorted({em.strip() for r in results for em in r["Email"].split(";") if em.strip()})
+        # Collect unique emails (case-insensitive deduplication preserving order)
+        unique_emails: List[str] = []
+        seen_lower = set()
+        for row in results:
+            for em in row["emails"]:
+                em_low = em.lower()
+                if em_low not in seen_lower:
+                    seen_lower.add(em_low)
+                    unique_emails.append(em)
+
         st.success(
-            f"Found **{len(results)}** matching record(s) with **{len(unique_emails)}** unique email(s) "
-            f"for **{q_author}**."
+            f"Found **{len(unique_emails)}** unique email(s) across **{len(results)}** publication(s) "
+            f"for **{st.session_state['last_searched_author']}**."
         )
+
+        # Unique Email Listing Section
+        st.subheader("📧 Unique Emails Found")
+        st.code("\n".join(unique_emails), language="text")
+
+        # Publications Table Section
+        st.subheader("📄 Matching Publications")
+        table_rows = [
+            {
+                "Author": r["author"],
+                "Email(s)": "; ".join(r["emails"]),
+                "Affiliation": r["affiliation"],
+                "Source": r["source"],
+                "Date": r["date"],
+                "Journal": r["journal"],
+                "Title": r["title"],
+                "URL": r["url"],
+            }
+            for r in results
+        ]
 
         st.dataframe(
-            results,
+            table_rows,
             use_container_width=True,
             hide_index=True,
             column_config={
-                "URL": st.column_config.LinkColumn("Publication Link", display_text="Open Article"),
+                "URL": st.column_config.LinkColumn("Article Link", display_text="Open Article"),
             },
         )
 
-        csv_bytes = rows_to_csv_bytes(results)
-        safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", q_author).strip("_") or "author"
         st.download_button(
-            label="📥 Download Results as CSV",
-            data=csv_bytes,
-            file_name=f"{safe_slug}_ncbi_emails.csv",
+            label="⬇️ Download Results (CSV)",
+            data=build_csv_bytes(results),
+            file_name=f"{quote_plus(st.session_state['last_searched_author'])}_ncbi_emails.csv",
             mime="text/csv",
         )
