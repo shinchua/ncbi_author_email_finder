@@ -376,7 +376,9 @@ def parse_pubmed_xml(roots: List[ET.Element], query_name: str, query_aff: str) -
                 if id_type == "doi" and aid.text:
                     doi = normalize_text(aid.text)
                 elif id_type == "pmc" and aid.text:
-                    pmcid = normalize_text(aid.text)
+                    raw_pmc = normalize_text(aid.text).replace("PMC", "").strip()
+                    if raw_pmc:
+                        pmcid = f"PMC{raw_pmc}"
 
             url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
             canonical_key = (
@@ -608,6 +610,25 @@ def search_ncbi_publications(
 
     pubmed_records = parse_pubmed_xml(pubmed_roots, author_name, affiliation)
     pmc_records = parse_pmc_xml(pmc_roots, author_name, affiliation)
+
+    # Cross-fetch PMC full-text XML for any matching PubMed records whose PMCID was not
+    # already inspected in the initial PMC search (e.g., to extract <back> Contributor Information emails)
+    fetched_pmc_numeric = {pid.replace("PMC", "").strip() for pid in pmc_ids}
+    already_parsed_pmc_numeric = {
+        rec["pmcid"].replace("PMC", "").strip() for rec in pmc_records if rec.get("pmcid")
+    }
+    known_pmc_numeric = fetched_pmc_numeric | already_parsed_pmc_numeric
+
+    missing_pmc_ids: List[str] = []
+    for rec in pubmed_records:
+        raw_pmc = (rec.get("pmcid") or "").replace("PMC", "").strip()
+        if raw_pmc and raw_pmc not in known_pmc_numeric and not rec["emails"]:
+            known_pmc_numeric.add(raw_pmc)
+            missing_pmc_ids.append(raw_pmc)
+
+    if missing_pmc_ids:
+        cross_pmc_roots = fetch_xml_batches("pmc", missing_pmc_ids, has_api_key)
+        pmc_records.extend(parse_pmc_xml(cross_pmc_roots, author_name, affiliation))
 
     merged: Dict[str, Dict] = {}
     for rec in pubmed_records + pmc_records:
