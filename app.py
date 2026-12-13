@@ -275,7 +275,7 @@ def extract_author_email_from_note(
     target_given: str,
     coauthors: List[Tuple[str, str]],
 ) -> List[str]:
-    """Extract email(s) belonging specifically to the target author from a correspondence note."""
+    """Extract email(s) belonging specifically to the target author from a correspondence or contributor note."""
     all_emails = EMAIL_REGEX.findall(note_text)
     if not all_emails:
         return []
@@ -484,15 +484,23 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
 
             corresp_map: Dict[str, str] = {}
             all_notes: List[str] = []
-            for note_el in (
+            seen_notes = set()
+            # Include both <front> correspondence notes and <back> Contributor Information notes
+            note_elements = (
                 article.findall(".//front//author-notes/corresp")
                 + article.findall(".//front//author-notes/fn")
-            ):
+                + article.findall(".//front//notes")
+                + article.findall(".//back//notes")
+                + article.findall(".//back//fn-group/fn")
+                + article.findall(".//back//corresp")
+            )
+            for note_el in note_elements:
                 note_id = note_el.attrib.get("id", "")
                 note_txt = normalize_text("".join(note_el.itertext()))
                 if note_id:
                     corresp_map[note_id] = note_txt
-                if note_txt:
+                if note_txt and note_txt not in seen_notes:
+                    seen_notes.add(note_txt)
                     all_notes.append(note_txt)
 
             contrib_authors: List[Tuple[ET.Element, str, str]] = []
