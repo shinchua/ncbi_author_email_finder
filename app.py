@@ -768,13 +768,12 @@ if results is not None:
     if not results:
         st.info(f"No matching publications found for **{st.session_state['last_searched_author']}**.")
     else:
+        email_results = [r for r in results if r["emails"]]
+
         # Collect unique emails (case-insensitive deduplication preserving order)
         unique_emails: List[str] = []
         seen_lower = set()
-        pubs_with_email = 0
-        for row in results:
-            if row["emails"]:
-                pubs_with_email += 1
+        for row in email_results:
             for em in row["emails"]:
                 em_low = em.lower()
                 if em_low not in seen_lower:
@@ -784,52 +783,50 @@ if results is not None:
         # Summary Metrics Row
         m_col1, m_col2, m_col3 = st.columns(3)
         m_col1.metric("Total Publications Found", len(results))
-        m_col2.metric("Publications with Email", pubs_with_email)
+        m_col2.metric("Publications with Email", len(email_results))
         m_col3.metric("Unique Emails Found", len(unique_emails))
 
-        if unique_emails:
+        if email_results:
             st.success(
                 f"Found **{len(results)}** matching publication(s) and **{len(unique_emails)}** unique email(s) "
-                f"for **{st.session_state['last_searched_author']}**."
+                f"across **{len(email_results)}** publication(s) for **{st.session_state['last_searched_author']}**."
             )
+
             st.subheader("📧 Unique Emails Found")
             st.code("\n".join(unique_emails), language="text")
+
+            st.subheader(f"📄 Publications with Email ({len(email_results)})")
+            table_rows = [
+                {
+                    "Author": r["author"],
+                    "Email(s)": "; ".join(r["emails"]),
+                    "Affiliation": r["affiliation"],
+                    "Source": r["source"],
+                    "Date": r["date"],
+                    "Journal": r["journal"],
+                    "Title": r["title"],
+                    "URL": r["url"],
+                }
+                for r in email_results
+            ]
+
+            st.dataframe(
+                table_rows,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "URL": st.column_config.LinkColumn("Article Link", display_text="Open Article"),
+                },
+            )
+
+            st.download_button(
+                label="⬇️ Download Results (CSV)",
+                data=build_csv_bytes(email_results),
+                file_name=f"{quote_plus(st.session_state['last_searched_author'])}_ncbi_emails.csv",
+                mime="text/csv",
+            )
         else:
             st.info(
                 f"Found **{len(results)}** matching publication(s) for "
                 f"**{st.session_state['last_searched_author']}**, but none listed a public email address."
             )
-
-        # All Matching Publications Table (sorted so publications with emails appear first)
-        sorted_results = sorted(results, key=lambda r: len(r["emails"]) == 0)
-
-        st.subheader(f"📄 Matching Publications ({len(sorted_results)})")
-        table_rows = [
-            {
-                "Author": r["author"],
-                "Email(s)": "; ".join(r["emails"]) if r["emails"] else "—",
-                "Affiliation": r["affiliation"],
-                "Source": r["source"],
-                "Date": r["date"],
-                "Journal": r["journal"],
-                "Title": r["title"],
-                "URL": r["url"],
-            }
-            for r in sorted_results
-        ]
-
-        st.dataframe(
-            table_rows,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "URL": st.column_config.LinkColumn("Article Link", display_text="Open Article"),
-            },
-        )
-
-        st.download_button(
-            label="⬇️ Download All Results (CSV)",
-            data=build_csv_bytes(sorted_results),
-            file_name=f"{quote_plus(st.session_state['last_searched_author'])}_ncbi_publications.csv",
-            mime="text/csv",
-        )
