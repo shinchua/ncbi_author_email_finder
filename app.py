@@ -5,7 +5,7 @@ import threading
 import time
 import urllib.error
 import xml.etree.ElementTree as ET
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 from urllib.parse import quote_plus
 
 import streamlit as st
@@ -210,8 +210,7 @@ def build_query(db: str, author_name: str, affiliation: str, tier: int) -> str:
 
     aff_clean = normalize_text(affiliation)
     if aff_clean:
-        aff_field = "[Affiliation]" if db == "pubmed" else "[Affiliation]"
-        return f"({author_query}) AND ({aff_clean}{aff_field})"
+        return f"({author_query}) AND ({aff_clean}[Affiliation])"
     return author_query
 
 
@@ -285,7 +284,6 @@ def extract_author_email_from_note(
     surname_tokens = tokenize_name(target_surname)
     given_tokens = tokenize_name(target_given)
 
-    # Check if the target author is mentioned anywhere in the note
     author_mentioned = False
     search_patterns: List[str] = []
 
@@ -309,12 +307,10 @@ def extract_author_email_from_note(
             author_mentioned = True
             break
 
-    # If the note only contains a single email and mentions this author, return it directly
     unique_note_emails = list(dict.fromkeys(all_emails))
     if len(unique_note_emails) == 1 and author_mentioned:
         return unique_note_emails
 
-    # Otherwise, isolate the segment after the target author's name up to the next co-author or semicolon
     coauthor_patterns: List[str] = []
     for co_sur, co_giv in coauthors:
         if co_sur == target_surname and co_giv == target_given:
@@ -332,11 +328,9 @@ def extract_author_email_from_note(
     for pat in search_patterns:
         for m in re.finditer(pat, note_text, flags=re.IGNORECASE):
             window = note_text[m.end() : m.end() + 500]
-            # Stop at semicolon if an email already appeared before it
             semi_idx = window.find(";")
             if semi_idx != -1 and EMAIL_REGEX.search(window[:semi_idx]):
                 window = window[:semi_idx]
-            # Stop if another co-author's name appears
             earliest_co = len(window)
             for co_pat in coauthor_patterns:
                 co_m = re.search(co_pat, window, flags=re.IGNORECASE)
@@ -356,7 +350,11 @@ def parse_pubmed_xml(roots: List[ET.Element], query_name: str, query_aff: str) -
     for root in roots:
         for article in root.findall(".//PubmedArticle"):
             pmid = normalize_text(article.findtext(".//MedlineCitation/PMID", ""))
-            title = normalize_text("".join(article.find(".//ArticleTitle").itertext())) if article.find(".//ArticleTitle") is not None else ""
+            title = (
+                normalize_text("".join(article.find(".//ArticleTitle").itertext()))
+                if article.find(".//ArticleTitle") is not None
+                else ""
+            )
             journal = normalize_text(article.findtext(".//Journal/Title", ""))
 
             pub_year = (
@@ -381,7 +379,11 @@ def parse_pubmed_xml(roots: List[ET.Element], query_name: str, query_aff: str) -
                     pmcid = normalize_text(aid.text)
 
             url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
-            canonical_key = f"doi:{doi.lower()}" if doi else (f"pmid:{pmid}" if pmid else f"title:{title.lower()}")
+            canonical_key = (
+                f"doi:{doi.lower()}"
+                if doi
+                else (f"pmid:{pmid}" if pmid else f"title:{title.lower()}")
+            )
 
             for author in article.findall(".//AuthorList/Author"):
                 surname = normalize_text(author.findtext("LastName", ""))
@@ -405,9 +407,6 @@ def parse_pubmed_xml(roots: List[ET.Element], query_name: str, query_aff: str) -
                     cleaned = clean_affiliation_text(raw_aff)
                     if cleaned and cleaned not in clean_affs:
                         clean_affs.append(cleaned)
-
-                if not emails:
-                    continue
 
                 records.append(
                     {
@@ -451,19 +450,31 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
                 val = normalize_text(aid.text or "")
                 if id_type == "pmid":
                     pmid = val
-                elif id_type in ("pmc", "pmcid"):
-                    pmcid = val if val.startswith("PMC") else f"PMC{val}"
+                elif id_type in ("pmc", "pmcid", "pmc-uid") and val:
+                    raw_num = val.replace("PMC", "").strip()
+                    pmcid = f"PMC{raw_num}"
                 elif id_type == "doi":
                     doi = val
 
-            url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/" if pmcid else ""
+            url = (
+                f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/"
+                if pmcid
+                else (
+                    f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+                    if pmid
+                    else (f"https://doi.org/{doi}" if doi else "")
+                )
+            )
             canonical_key = (
                 f"doi:{doi.lower()}"
                 if doi
-                else (f"pmid:{pmid}" if pmid else (f"pmc:{pmcid}" if pmcid else f"title:{title.lower()}"))
+                else (
+                    f"pmid:{pmid}"
+                    if pmid
+                    else (f"pmc:{pmcid}" if pmcid else f"title:{title.lower()}")
+                )
             )
 
-            # Build lookup maps for affiliations and correspondence notes
             aff_map: Dict[str, str] = {}
             for aff_el in article.findall(".//front//aff"):
                 aff_id = aff_el.attrib.get("id", "")
@@ -473,7 +484,10 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
 
             corresp_map: Dict[str, str] = {}
             all_notes: List[str] = []
-            for note_el in article.findall(".//front//author-notes/corresp") + article.findall(".//front//author-notes/fn"):
+            for note_el in (
+                article.findall(".//front//author-notes/corresp")
+                + article.findall(".//front//author-notes/fn")
+            ):
                 note_id = note_el.attrib.get("id", "")
                 note_txt = normalize_text("".join(note_el.itertext()))
                 if note_id:
@@ -481,7 +495,6 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
                 if note_txt:
                     all_notes.append(note_txt)
 
-            # Gather all co-authors first so multi-author correspondence blocks can be split cleanly
             contrib_authors: List[Tuple[ET.Element, str, str]] = []
             for contrib in article.findall(".//front//contrib-group/contrib[@contrib-type='author']"):
                 sur = normalize_text(contrib.findtext(".//name/surname", ""))
@@ -506,7 +519,6 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
                         elif ref_type in ("corresp", "fn") and single_id in corresp_map:
                             linked_corresp_texts.append(corresp_map[single_id])
 
-                # Also capture inline <aff> or <email> inside <contrib>
                 for inline_aff in contrib.findall(".//aff"):
                     raw_affs.append(normalize_text("".join(inline_aff.itertext())))
 
@@ -523,7 +535,6 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
                         if em not in emails:
                             emails.append(em)
 
-                # Check linked <corresp> notes (splitting if shared with co-authors)
                 for c_txt in linked_corresp_texts:
                     note_emails = EMAIL_REGEX.findall(c_txt)
                     if len(set(note_emails)) == 1:
@@ -534,21 +545,16 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
                             if em not in emails:
                                 emails.append(em)
 
-                # Check emails embedded directly in the author's affiliation text
                 for raw_aff in raw_affs:
                     for em in EMAIL_REGEX.findall(raw_aff):
                         if em not in emails:
                             emails.append(em)
 
-                # Scan all <corresp>/<fn> notes by author name when still unmatched
                 if not emails:
                     for n_txt in all_notes:
                         for em in extract_author_email_from_note(n_txt, surname, given_names, coauthor_names):
                             if em not in emails:
                                 emails.append(em)
-
-                if not emails:
-                    continue
 
                 clean_affs: List[str] = []
                 for raw_aff in raw_affs:
@@ -580,7 +586,7 @@ def parse_pmc_xml(roots: List[ET.Element], query_name: str, query_aff: str) -> L
 # Cached Search Orchestrator & Deduplication
 # =====================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
-def search_ncbi_author_emails(
+def search_ncbi_publications(
     author_name: str,
     affiliation: str,
     max_papers: int,
@@ -622,7 +628,9 @@ def search_ncbi_author_emails(
 def build_csv_bytes(rows: List[Dict]) -> bytes:
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Author", "Email(s)", "Affiliation", "Source", "Date", "Journal", "Title", "PMID", "PMCID", "DOI", "URL"])
+    writer.writerow(
+        ["Author", "Email(s)", "Affiliation", "Source", "Date", "Journal", "Title", "PMID", "PMCID", "DOI", "URL"]
+    )
     for r in rows:
         writer.writerow(
             [
@@ -671,7 +679,7 @@ def clear_inputs_and_results() -> None:
 # Main Streamlit UI
 # =====================================================================
 st.title("🔬 NCBI Author Email Finder")
-st.caption("Search PubMed and PubMed Central (PMC) for corresponding author email addresses.")
+st.caption("Search PubMed and PubMed Central (PMC) for author publications and corresponding email addresses.")
 
 creds_ok, api_key_val = configure_entrez()
 has_api_key = bool(api_key_val)
@@ -731,16 +739,19 @@ if search_clicked:
         clean_aff = affiliation.strip()
         try:
             with st.spinner(f"Searching PubMed and PMC for **{clean_author}** (up to {max_papers} articles)..."):
-                results = search_ncbi_author_emails(
+                results = search_ncbi_publications(
                     author_name=clean_author,
                     affiliation=clean_aff,
                     max_papers=max_papers,
                     has_api_key=has_api_key,
                 )
 
-            if not results and max_papers == 100:
-                with st.spinner(f"No matches in top 100 — expanding search for **{clean_author}** to 300 articles..."):
-                    results = search_ncbi_author_emails(
+            has_any_email = any(r["emails"] for r in results)
+            if not has_any_email and max_papers == 100:
+                with st.spinner(
+                    f"No emails found in top 100 — expanding search for **{clean_author}** to 300 articles..."
+                ):
+                    results = search_ncbi_publications(
                         author_name=clean_author,
                         affiliation=clean_aff,
                         max_papers=300,
@@ -755,33 +766,48 @@ if search_clicked:
 results = st.session_state["search_results"]
 if results is not None:
     if not results:
-        st.info(f"No public author emails found for **{st.session_state['last_searched_author']}**.")
+        st.info(f"No matching publications found for **{st.session_state['last_searched_author']}**.")
     else:
         # Collect unique emails (case-insensitive deduplication preserving order)
         unique_emails: List[str] = []
         seen_lower = set()
+        pubs_with_email = 0
         for row in results:
+            if row["emails"]:
+                pubs_with_email += 1
             for em in row["emails"]:
                 em_low = em.lower()
                 if em_low not in seen_lower:
                     seen_lower.add(em_low)
                     unique_emails.append(em)
 
-        st.success(
-            f"Found **{len(unique_emails)}** unique email(s) across **{len(results)}** publication(s) "
-            f"for **{st.session_state['last_searched_author']}**."
-        )
+        # Summary Metrics Row
+        m_col1, m_col2, m_col3 = st.columns(3)
+        m_col1.metric("Total Publications Found", len(results))
+        m_col2.metric("Publications with Email", pubs_with_email)
+        m_col3.metric("Unique Emails Found", len(unique_emails))
 
-        # Unique Email Listing Section
-        st.subheader("📧 Unique Emails Found")
-        st.code("\n".join(unique_emails), language="text")
+        if unique_emails:
+            st.success(
+                f"Found **{len(results)}** matching publication(s) and **{len(unique_emails)}** unique email(s) "
+                f"for **{st.session_state['last_searched_author']}**."
+            )
+            st.subheader("📧 Unique Emails Found")
+            st.code("\n".join(unique_emails), language="text")
+        else:
+            st.info(
+                f"Found **{len(results)}** matching publication(s) for "
+                f"**{st.session_state['last_searched_author']}**, but none listed a public email address."
+            )
 
-        # Publications Table Section
-        st.subheader("📄 Matching Publications")
+        # All Matching Publications Table (sorted so publications with emails appear first)
+        sorted_results = sorted(results, key=lambda r: len(r["emails"]) == 0)
+
+        st.subheader(f"📄 Matching Publications ({len(sorted_results)})")
         table_rows = [
             {
                 "Author": r["author"],
-                "Email(s)": "; ".join(r["emails"]),
+                "Email(s)": "; ".join(r["emails"]) if r["emails"] else "—",
                 "Affiliation": r["affiliation"],
                 "Source": r["source"],
                 "Date": r["date"],
@@ -789,7 +815,7 @@ if results is not None:
                 "Title": r["title"],
                 "URL": r["url"],
             }
-            for r in results
+            for r in sorted_results
         ]
 
         st.dataframe(
@@ -802,8 +828,8 @@ if results is not None:
         )
 
         st.download_button(
-            label="⬇️ Download Results (CSV)",
-            data=build_csv_bytes(results),
-            file_name=f"{quote_plus(st.session_state['last_searched_author'])}_ncbi_emails.csv",
+            label="⬇️ Download All Results (CSV)",
+            data=build_csv_bytes(sorted_results),
+            file_name=f"{quote_plus(st.session_state['last_searched_author'])}_ncbi_publications.csv",
             mime="text/csv",
         )
